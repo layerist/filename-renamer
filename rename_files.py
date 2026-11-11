@@ -9,7 +9,7 @@ Main guarantees:
 - broken symlinks count as occupied destinations;
 - regular-file identity is captured during planning and checked again before rename;
 - backups are copied from a verified open file descriptor and source mutation is detected;
-- filename limits are enforced by characters and, on POSIX, filesystem byte limits;
+- filename limits are enforced by characters, POSIX bytes, and Windows UTF-16 units;
 - supports recursion, extension filters, backups, parallel execution, and Ctrl+C;
 - Windows reserved names / trailing spaces and dots are handled portably;
 - planning order is deterministic even if os.scandir() order is not;
@@ -167,9 +167,14 @@ def split_filename(name: str) -> tuple[str, str]:
 
 
 def is_windows_reserved_stem(stem: str) -> bool:
-    """Return True for Win32 device names, including trailing-dot/space forms."""
-    normalized = unicodedata.normalize("NFKC", stem).rstrip(" .").upper()
-    return normalized in WINDOWS_RESERVED
+    """Detect Win32 device names, even before multiple extensions.
+
+    Windows treats names such as ``CON.txt.old`` and ``AUX .log`` as device
+    names, not just the exact stem ``CON`` or ``AUX``.
+    """
+    normalized = unicodedata.normalize("NFKC", stem).upper()
+    device_name = normalized.split(".", 1)[0].rstrip(" ")
+    return device_name in WINDOWS_RESERVED
 
 
 def path_lexists(path: Path) -> bool:
@@ -182,8 +187,8 @@ def directory_name_max_bytes(directory: str) -> Optional[int]:
     """
     Return the filesystem component-name byte limit on POSIX.
 
-    On Windows, Win32 naming rules are character-oriented enough for this
-    sanitizer's configurable max_length, so no byte limit is applied here.
+    On Windows, UTF-16 component limits are enforced in _fits_component(),
+    so this POSIX-only byte limit does not apply.
     """
     if os.name == "nt":
         return None
@@ -202,6 +207,10 @@ def filesystem_encoded_length(value: str) -> int:
 def _fits_component(name: str, directory: Path, max_chars: int) -> bool:
     if len(name) > max_chars:
         return False
+    if os.name == "nt":
+        # NTFS component limits count UTF-16 code units, not Python Unicode
+        # code points. A supplementary character (e.g. an emoji) uses two.
+        return len(name.encode("utf-16-le", errors="surrogatepass")) // 2 <= 255
     byte_limit = directory_name_max_bytes(os.fspath(directory))
     return byte_limit is None or filesystem_encoded_length(name) <= byte_limit
 
@@ -661,7 +670,17 @@ def copy_backup_exclusive(
 
             with target.open("xb") as dst:
                 created_identity = identity_from_stat(os.fstat(dst.fileno()))
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
+                # Copy only the size observed during planning. An actively
+                # growing source must not make the backup copy unbounded.
+                remaining = expected_identity.size
+                while remaining:
+                    chunk = src.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise RuntimeError("source was truncated during backup copy")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+                if src.read(1):
+                    raise RuntimeError("source grew during backup copy")
                 dst.flush()
                 if fsync_backup:
                     os.fsync(dst.fileno())
@@ -705,27 +724,37 @@ def copy_backup_exclusive(
         raise
 
 
-def link_then_unlink(source: Path, target: Path) -> None:
-    """
-    Portable POSIX no-overwrite fallback for regular files.
+def link_then_unlink(
+    source: Path,
+    target: Path,
+    *,
+    expected_identity: Optional[FileIdentity] = None,
+) -> None:
+    """POSIX no-overwrite hard-link fallback for regular files.
 
-    os.link() atomically fails if target already exists. This is not a true
-    atomic rename because both names briefly coexist, so Linux first attempts
-    renameat2(RENAME_NOREPLACE).
+    Both names briefly coexist. Verify the newly linked object against the
+    planned source before unlinking it; a source replacement between the
+    caller's last stat and os.link() must not silently move the wrong file.
+    This cannot eliminate a replacement between the final check and unlink.
     """
+    # Record the expected inode before creating the link, even for direct
+    # callers. A target swapped after os.link() must not be deleted on rollback.
+    if expected_identity is None:
+        expected_identity = capture_identity(source)
     os.link(source, target, follow_symlinks=False)
-    # If another process replaces the source between link and unlink, do not
-    # knowingly delete the new source. We cannot eliminate this race entirely
-    # without a native atomic no-overwrite rename primitive.
-    linked_identity = capture_identity(target)
+    linked_identity: Optional[FileIdentity] = None
     try:
+        linked_identity = capture_identity(target)
+        if not same_identity_value(linked_identity, expected_identity):
+            raise RuntimeError("source changed before hard-link rename fallback")
         if not _same_file_object(source, linked_identity):
             raise RuntimeError("source changed during hard-link rename fallback")
         source.unlink()
     except BaseException:
-        # Never delete a destination belonging to a different file if another
-        # process replaced the temporary hard link while we were working.
-        if _same_file_object(target, linked_identity):
+        # Only unlink an inode known to belong to the original source. When
+        # identity differs, a foreign process might have replaced the target;
+        # leaving a possible extra hard link is safer than deleting its file.
+        if _same_file_object(target, expected_identity):
             try:
                 target.unlink()
             except OSError:
@@ -735,7 +764,7 @@ def link_then_unlink(source: Path, target: Path) -> None:
                     target,
                 )
         else:
-            LOGGER.critical("Rollback skipped: destination changed externally: %s", target)
+            LOGGER.critical("Rollback skipped: unexpected destination identity: %s", target)
         raise
 
 
@@ -820,7 +849,9 @@ def darwin_rename_noreplace(source: Path, target: Path) -> bool:
     raise OSError(error, os.strerror(error), os.fspath(source), os.fspath(target))
 
 
-def rename_no_overwrite(source: Path, target: Path) -> None:
+def rename_no_overwrite(
+    source: Path, target: Path, *, expected_identity: Optional[FileIdentity] = None
+) -> None:
     """Rename a regular file without intentionally replacing an existing path."""
     if os.name == "nt":
         # Win32 os.rename() fails when the destination already exists.
@@ -831,7 +862,7 @@ def rename_no_overwrite(source: Path, target: Path) -> None:
         return
 
     try:
-        link_then_unlink(source, target)
+        link_then_unlink(source, target, expected_identity=expected_identity)
     except OSError as exc:
         if exc.errno in {
             errno.EXDEV,
@@ -914,7 +945,9 @@ def execute_plan(
         # source-replacement window before the no-overwrite operation.
         if not same_identity(plan.source, plan.source_identity):
             raise RuntimeError(f"source changed immediately before rename: {plan.source}")
-        rename_no_overwrite(plan.source, plan.target)
+        rename_no_overwrite(
+            plan.source, plan.target, expected_identity=plan.source_identity
+        )
         renamed = True
 
         # Verify that the object which arrived at the target is still the
