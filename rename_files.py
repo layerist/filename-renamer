@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-File Sanitizer v7 — race-hardened deterministic batch filename sanitizer.
+File Sanitizer v8 — race-hardened deterministic batch filename sanitizer.
 
 Main guarantees:
 - never intentionally overwrites an existing path;
@@ -8,6 +8,7 @@ Main guarantees:
 - original filenames, rename targets, and backup paths are reserved together;
 - broken symlinks count as occupied destinations;
 - regular-file identity is captured during planning and checked again before rename;
+- single-link POSIX source changes are checked even when mtime is restored;
 - backups are copied from a verified open file descriptor and source mutation is detected;
 - filename limits are enforced by characters, POSIX bytes, and Windows UTF-16 units;
 - supports recursion, extension filters, backups, parallel execution, and Ctrl+C;
@@ -60,7 +61,6 @@ LOGGER = logging.getLogger("file_sanitizer")
 STOP_EVENT = threading.Event()
 
 ILLEGAL_CHARS = frozenset('<>:"/\\|?*')
-WHITESPACE_RE = re.compile(r"\s+")
 
 # Win32 device names are reserved even when followed by an extension.
 WINDOWS_RESERVED = frozenset(
@@ -87,6 +87,8 @@ class FileIdentity:
     mode: int
     size: int
     mtime_ns: int
+    ctime_ns: Optional[int] = None
+    nlink: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,7 @@ class RenamePlan:
     target: Path
     source_identity: FileIdentity
     backup_target: Optional[Path] = None
+    parent_identity: Optional[tuple[int, int]] = None
 
 
 @dataclass(frozen=True)
@@ -156,7 +159,8 @@ def normalize_extensions(values: Optional[Sequence[str]]) -> Optional[frozenset[
             item = item.strip().casefold()
             if item.lstrip("."):
                 result.add("." + item.lstrip("."))
-    return frozenset(result) or None
+    # An explicitly supplied but empty filter must not match every file.
+    return frozenset(result)
 
 
 def split_filename(name: str) -> tuple[str, str]:
@@ -210,10 +214,12 @@ def filesystem_encoded_length(value: str) -> int:
 def _fits_component(name: str, directory: Path, max_chars: int) -> bool:
     if len(name) > max_chars:
         return False
+    # Enforce the Windows component limit on all platforms, since the
+    # sanitizer produces portable names rather than merely local ones.
+    if len(name.encode("utf-16-le", errors="surrogatepass")) // 2 > 255:
+        return False
     if os.name == "nt":
-        # NTFS component limits count UTF-16 code units, not Python Unicode
-        # code points. A supplementary character (e.g. an emoji) uses two.
-        return len(name.encode("utf-16-le", errors="surrogatepass")) // 2 <= 255
+        return True
     byte_limit = directory_name_max_bytes(os.fspath(directory))
     return byte_limit is None or filesystem_encoded_length(name) <= byte_limit
 
@@ -307,17 +313,34 @@ def sanitize_filename(name: str, cfg: SanitizerConfig, directory: Path) -> str:
     if cfg.normalize_unicode:
         working = unicodedata.normalize("NFKC", working)
 
-    translated: list[str] = []
-    for char in working:
-        codepoint = ord(char)
-        if (char in ILLEGAL_CHARS or codepoint < 32 or codepoint == 127
-                or 0xD800 <= codepoint <= 0xDFFF):
-            translated.append(cfg.replacement)
-        else:
-            translated.append(char)
+    def translate(part: str) -> str:
+        # Process whitespace and unsafe characters in one pass so characters
+        # inserted by the replacement are never processed a second time.
+        translated: list[str] = []
+        in_whitespace = False
+        for char in part:
+            codepoint = ord(char)
+            if (char in ILLEGAL_CHARS or codepoint < 32 or codepoint == 127
+                    or 0xD800 <= codepoint <= 0xDFFF):
+                translated.append(cfg.replacement)
+                in_whitespace = False
+            elif char.isspace():
+                if not in_whitespace:
+                    translated.append(cfg.replacement)
+                in_whitespace = True
+            else:
+                translated.append(char)
+                in_whitespace = False
+        return "".join(translated)
 
-    working = "".join(translated)
-    working = WHITESPACE_RE.sub(cfg.replacement, working)
+    # Recognize existing literal replacement tokens before translating
+    # their surroundings, including replacements containing whitespace.
+    if cfg.replacement and any(ch.isspace() for ch in cfg.replacement):
+        working = cfg.replacement.join(
+            translate(part) for part in working.split(cfg.replacement)
+        )
+    else:
+        working = translate(working)
 
     if cfg.replacement:
         working = re.sub(
@@ -366,6 +389,8 @@ def identity_from_stat(st: os.stat_result) -> FileIdentity:
         mode=st.st_mode,
         size=st.st_size,
         mtime_ns=st.st_mtime_ns,
+        ctime_ns=st.st_ctime_ns,
+        nlink=st.st_nlink,
     )
 
 
@@ -386,12 +411,43 @@ def same_identity_value(actual: FileIdentity, expected: FileIdentity) -> bool:
     )
 
 
-def same_identity(path: Path, expected: FileIdentity) -> bool:
+def same_source_identity_value(actual: FileIdentity, expected: FileIdentity) -> bool:
+    """Compare a source before moving it, including POSIX change time.
+
+    Do not use ctime after a rename or hard-link operation: those operations
+    can legitimately change it. Other aliases of a multiply-linked inode
+    may also be renamed by workers in the same batch.
+    """
+    return same_identity_value(actual, expected) and (
+        os.name == "nt"
+        or expected.nlink != 1
+        or expected.ctime_ns is None
+        or actual.ctime_ns == expected.ctime_ns
+    )
+
+
+def same_identity(
+    path: Path, expected: FileIdentity, *, before_move: bool = False
+) -> bool:
     try:
         actual = capture_identity(path)
     except OSError:
         return False
-    return same_identity_value(actual, expected)
+    compare = same_source_identity_value if before_move else same_identity_value
+    return compare(actual, expected)
+
+
+def directory_identity(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(os.fspath(path))
+    return st.st_dev, st.st_ino
+
+
+def verify_plan_parent(plan: RenamePlan) -> None:
+    if (plan.parent_identity is not None
+            and directory_identity(plan.source.parent) != plan.parent_identity):
+        raise RuntimeError(f"source directory was replaced after planning: {plan.source.parent}")
 
 
 def candidate_name(
@@ -476,23 +532,33 @@ def iter_files(
     stats: Optional[Statistics] = None,
 ) -> Iterator[Path]:
     stack = [root]
-    visited_dirs: set[tuple[int, int]] = set()
+    visited_dirs: set[tuple[int, int] | str] = set()
 
     while stack and not STOP_EVENT.is_set():
         current = stack.pop()
 
         try:
-            if follow_directory_symlinks:
-                current_stat = current.stat()
-                directory_id = (current_stat.st_dev, current_stat.st_ino)
-                if directory_id in visited_dirs:
-                    LOGGER.warning(
-                        "%sSkipped directory cycle: %s",
-                        Fore.YELLOW,
-                        current,
-                    )
-                    continue
-                visited_dirs.add(directory_id)
+            # Track directory identities even without following symlinks.
+            # Windows junctions and some filesystem aliases can otherwise
+            # produce cycles despite follow_symlinks=False.
+            current_stat = current.stat() if follow_directory_symlinks else current.lstat()
+            if not stat.S_ISDIR(current_stat.st_mode):
+                raise NotADirectoryError(os.fspath(current))
+            if (not follow_directory_symlinks and os.name == "nt"
+                    and getattr(current_stat, "st_reparse_tag", None)
+                    == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)):
+                continue
+            # Some filesystems provide no useful inode number. In that case
+            # track the resolved path rather than treating all directories
+            # on the volume as the same object.
+            directory_id = (
+                (current_stat.st_dev, current_stat.st_ino)
+                if current_stat.st_ino else os.path.normcase(os.fspath(current.resolve()))
+            )
+            if directory_id in visited_dirs:
+                LOGGER.warning("%sSkipped directory cycle or alias: %s", Fore.YELLOW, current)
+                continue
+            visited_dirs.add(directory_id)
 
             with os.scandir(current) as scan:
                 entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
@@ -573,14 +639,19 @@ def build_plan(
     plans: list[RenamePlan] = []
     scanned_parents: set[Path] = set()
     unreadable_parents: set[Path] = set()
+    parent_identities: dict[Path, tuple[int, int]] = {}
 
     for position, source in enumerate(file_list):
         if STOP_EVENT.is_set():
             stats.cancelled += len(file_list) - position
             break
         try:
+            parent = source.parent
+            parent_id = directory_identity(parent)
+            if parent_identities.setdefault(parent, parent_id) != parent_id:
+                raise RuntimeError(f"directory was replaced during planning: {parent}")
             identity = capture_identity(source)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             stats.failed += 1
             LOGGER.error("%sCould not stat %s | %s", Fore.RED, source, exc)
             continue
@@ -653,6 +724,7 @@ def build_plan(
                 target=target,
                 source_identity=identity,
                 backup_target=backup_target,
+                parent_identity=parent_id,
             )
         )
 
@@ -664,7 +736,7 @@ def _verify_open_source(src: BinaryIO, expected: FileIdentity) -> None:
     actual = identity_from_stat(os.fstat(src.fileno()))
     if not stat.S_ISREG(actual.mode):
         raise RuntimeError("opened source is no longer a regular file")
-    if not same_identity_value(actual, expected):
+    if not same_source_identity_value(actual, expected):
         raise RuntimeError("opened source does not match the file captured during planning")
 
 
@@ -698,6 +770,10 @@ def _copy_backup_metadata(src: BinaryIO, dst: BinaryIO, source_stat: os.stat_res
     if sys.platform.startswith("linux") and hasattr(os, "listxattr"):
         try:
             for name in os.listxattr(src_fd):
+                # Linux file capabilities can grant privileges to an
+                # executable independently of its permission bits.
+                if name == "security.capability":
+                    continue
                 try:
                     os.setxattr(dst_fd, name, os.getxattr(src_fd, name))
                 except OSError:
@@ -705,10 +781,13 @@ def _copy_backup_metadata(src: BinaryIO, dst: BinaryIO, source_stat: os.stat_res
         except (OSError, NotImplementedError):
             LOGGER.debug("Could not list source attributes", exc_info=True)
     try:
+        # A newly copied file can have different ownership. Never copy
+        # set-user-ID/set-group-ID bits onto an executable backup.
+        mode = stat.S_IMODE(source_stat.st_mode) & ~(stat.S_ISUID | stat.S_ISGID)
         if hasattr(os, "fchmod"):
-            os.fchmod(dst_fd, stat.S_IMODE(source_stat.st_mode))
+            os.fchmod(dst_fd, mode)
         elif _same_file_object(target, created_identity):
-            os.chmod(target, stat.S_IMODE(source_stat.st_mode))
+            os.chmod(target, mode)
     except (OSError, NotImplementedError):
         LOGGER.debug("Could not copy permissions to %s", target, exc_info=True)
 
@@ -736,7 +815,7 @@ def copy_backup_exclusive(
         with open(source, "rb", opener=open_source) as src:
             source_stat = os.fstat(src.fileno())
             _verify_open_source(src, expected_identity)
-            if not same_identity(source, expected_identity):
+            if not same_identity(source, expected_identity, before_move=True):
                 raise RuntimeError("source path changed before backup copy")
 
             # Start private on POSIX, avoiding exposure of copied data before
@@ -757,7 +836,7 @@ def copy_backup_exclusive(
                     raise RuntimeError("source grew during backup copy")
                 dst.flush()
                 _verify_open_source(src, expected_identity)
-                if not same_identity(source, expected_identity):
+                if not same_identity(source, expected_identity, before_move=True):
                     raise RuntimeError("source path changed during backup copy")
                 if not _same_file_object(target, created_identity):
                     raise RuntimeError("backup target was replaced during creation")
@@ -773,11 +852,11 @@ def copy_backup_exclusive(
                 if (os.name != "nt" and source_stat.st_nlink == 1
                         and os.fstat(src.fileno()).st_ctime_ns != source_stat.st_ctime_ns):
                     raise RuntimeError("source metadata changed during backup copy")
-                if not same_identity(source, expected_identity):
+                if not same_identity(source, expected_identity, before_move=True):
                     raise RuntimeError("source path changed during backup copy")
                 if not _same_file_object(target, created_identity):
                     raise RuntimeError("backup target was replaced during creation")
-        if not _same_file_object(target, created_identity):
+        if created_identity is None or not _same_file_object(target, created_identity):
             raise RuntimeError("backup target was replaced before completion")
         return target
 
@@ -807,8 +886,11 @@ def link_then_unlink(
     # callers. A target swapped after os.link() must not be deleted on rollback.
     if expected_identity is None:
         expected_identity = capture_identity(source)
+    if not stat.S_ISREG(expected_identity.mode):
+        raise RuntimeError(f"hard-link rename requires a regular file: {source}")
+    if not same_identity(source, expected_identity, before_move=True):
+        raise RuntimeError(f"source changed before hard-link rename: {source}")
     os.link(source, target, follow_symlinks=False)
-    linked_identity: Optional[FileIdentity] = None
     try:
         linked_identity = capture_identity(target)
         if not same_identity_value(linked_identity, expected_identity):
@@ -922,7 +1004,11 @@ def rename_no_overwrite(
     source: Path, target: Path, *, expected_identity: Optional[FileIdentity] = None
 ) -> None:
     """Rename a regular file without intentionally replacing an existing path."""
-    if expected_identity is not None and not same_identity(source, expected_identity):
+    if expected_identity is None:
+        expected_identity = capture_identity(source)
+    if not stat.S_ISREG(expected_identity.mode):
+        raise RuntimeError(f"rename requires a regular file: {source}")
+    if not same_identity(source, expected_identity, before_move=True):
         raise RuntimeError(f"source changed immediately before rename: {source}")
     if os.name == "nt":
         # Win32 os.rename() fails when the destination already exists.
@@ -983,7 +1069,8 @@ def execute_plan(
     renamed = False
 
     try:
-        if not same_identity(plan.source, plan.source_identity):
+        verify_plan_parent(plan)
+        if not same_identity(plan.source, plan.source_identity, before_move=True):
             raise RuntimeError(
                 f"source changed, disappeared, or was replaced after planning: {plan.source}"
             )
@@ -1010,6 +1097,8 @@ def execute_plan(
             if fsync_backup and fsync_dir:
                 fsync_directory(plan.backup_target.parent)
 
+        # Recheck the directory before moving the source.
+        verify_plan_parent(plan)
         # rename_no_overwrite rechecks the source immediately before moving.
         rename_no_overwrite(
             plan.source, plan.target, expected_identity=plan.source_identity
@@ -1061,6 +1150,13 @@ def process_directory(
     follow_directory_symlinks: bool,
     max_attempts: int,
 ) -> Statistics:
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    if fsync_backup and not backup:
+        raise ValueError("fsync_backup requires backup")
+    directory_name_max_bytes.cache_clear()
     root = directory.expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Invalid directory: {root}")
@@ -1092,8 +1188,9 @@ def process_directory(
         return stats
 
     if dry_run:
-        for plan in plans:
+        for position, plan in enumerate(plans):
             if STOP_EVENT.is_set():
+                stats.cancelled += len(plans) - position
                 LOGGER.warning("Dry-run interrupted; no filesystem changes made")
                 return stats
             backup_info = (
@@ -1366,6 +1463,8 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     if args.fsync_backup and not args.backup:
         parser.error("--fsync-backup requires --backup")
+    if args.file_types is not None and not normalize_extensions(args.file_types):
+        parser.error("--file-types must contain at least one extension")
 
     return args
 
@@ -1374,11 +1473,9 @@ def handle_signal(signum: int, *_: object) -> None:
     if STOP_EVENT.is_set():
         raise KeyboardInterrupt
 
+    # Logging acquires locks and may reenter a partially completed logging
+    # call when invoked from a Python signal handler.
     STOP_EVENT.set()
-    LOGGER.warning(
-        "Stopping after signal %s; already-running filesystem operations will finish...",
-        signum,
-    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1420,6 +1517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
         if STOP_EVENT.is_set() or stats.cancelled:
+            LOGGER.warning("Interrupted; already-running filesystem operations have finished")
             return 130
         return 2 if stats.failed else 0
 
